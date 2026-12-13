@@ -1,17 +1,12 @@
 {
-	"ignored_packages":
-	[
-		"Vintage",
-	],
-	"index_files": true,
-	"theme": "Adaptive.sublime-theme",
-	"color_scheme": "Packages/Dracula Color Scheme/Dracula.tmTheme",
-	"font_size":15,
-	"line_padding_top":10,
-	"line_padding_bottom":10,
+	"font_size":14,
 	"font_face":"JetbrainsMono Nerd Font",
+	"save_on_focus_lost":true,
+	"highlight_line":true,
     "caret_style":"phase",
-    "save_on_focus_lost":true,
-    "highlight_line":true,
-
+    "line_padding_bottom":10,
+	"line_padding_top":10,
+	"theme": "Adaptive.sublime-theme",
+	"color_scheme": "Packages/Aura Theme Color Scheme/aura-theme.tmTheme",
+    "word_wrap": false,
 }
