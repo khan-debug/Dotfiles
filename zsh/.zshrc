@@ -8,7 +8,7 @@ alias ls='eza -lh --icons'
 alias setupstarship='chsh -s $(which zsh) && curl -sS https://starship.rs/install.sh | sh && starship preset catppuccin-powerline -o ~/.config/starship.toml && git clone https://github.com/zsh-users/zsh-autosuggestions ~/.zsh/zsh-autosuggestions && git clone https://github.com/zsh-users/zsh-syntax-highlighting.git ~/.zsh/zsh-syntax-highlighting'
 alias setupgit='brew install git gh git-lfs'
 alias setupbrew='/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
-
+alias lg='lazygit'
 ##### PATH & HOMEBREW #####
 export PATH="$HOME/.local/bin:$PATH"
 
