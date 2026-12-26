@@ -168,7 +168,11 @@ link_dotfile() {   # <stow package> <path inside package == path inside $HOME>
   [[ $dst -ef $src ]] && return 0   # already linked
   [[ ! -e $dst && ! -L $dst ]] || mv "$dst" "$dst.bak-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$(dirname "$dst")"      # stops stow from symlinking all of ~/.config
-  stow -d "$DOTFILES" -t "$HOME" -R "$1"
+  if has stow; then
+    (cd "$DOTFILES" && stow "$1")   # target = parent of Dotfiles, i.e. $HOME
+  else
+    ln -s "$src" "$dst"
+  fi
 }
 
 configure_dotfiles() {   # link zsh + neovim from dotfiles, or write the built-in zshrc
