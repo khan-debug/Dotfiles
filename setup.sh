@@ -19,15 +19,15 @@ case $(uname -m) in
 esac
 
 CONF="$HOME/.config"
-BREW=/home/linuxbrew/.linuxbrew/bin/brew
 KEY="$HOME/.ssh/id_ed25519"
 DOTFILES="$HOME/Dotfiles"
+DEFAULT_DOTFILES="https://github.com/khan-debug/Dotfiles.git"
+ZINIT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/zinit/zinit.git"
 
 say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m!! %s\033[0m\n' "$*" >&2; }
 has()  { command -v "$1" >/dev/null 2>&1; }
 ask()  { local a; read -rp "$1 [Y/n] " a; [[ ! $a =~ ^[Nn] ]]; }
-clone() { [[ -d $2 ]] || git clone --depth=1 "$1" "$2"; }
 
 pkg() {
   case $OS in
@@ -40,15 +40,12 @@ pkg() {
 # ---------- questions (all up front) ----------
 ask "Set up Git + GitHub SSH signing?"      && DO_GIT=1  || DO_GIT=0
 ask "Install lazygit (native)?"             && DO_LG=1   || DO_LG=0
-ask "Set up LazyVim?"                       && DO_LV=1   || DO_LV=0
 ask "Install JetBrainsMono Nerd Font (needed for prompt icons)?" && DO_FONT=1 || DO_FONT=0
-read -rp "Your dotfiles git URL (needs zsh/.zshrc) [Enter = use default zshrc]: " DOTFILES_REPO
-DO_BREW=0 BREW_PKGS=()
-if ask "Install Homebrew?"; then
-  DO_BREW=1
-  read -rp "Brew packages [Enter = ripgrep fzf bat eza | 'none' | your own list]: " reply
-  [[ $reply == none ]] || read -ra BREW_PKGS <<<"${reply:-ripgrep fzf bat eza}"
-fi
+read -rp "Dotfiles git URL [Enter = $DEFAULT_DOTFILES | 'none' = built-in zshrc]: " DOTFILES_REPO
+DOTFILES_REPO=${DOTFILES_REPO:-$DEFAULT_DOTFILES}
+read -rp "CLI tools [Enter = bat eza | 'none' | your own list]: " reply
+CLI_PKGS=()
+[[ $reply == none ]] || read -ra CLI_PKGS <<<"${reply:-bat eza}"
 
 if (( DO_GIT )); then
   old_name=$(git config --global user.name 2>/dev/null || true)
@@ -82,7 +79,7 @@ install_core() {
   esac
 }
 
-install_neovim() {   # LazyVim needs >= 0.11.2; many distros ship older
+install_neovim() {   # the nvim config needs >= 0.11.2; many distros ship older
   local min=0.11.2 cur=0
   has nvim && cur=$(nvim --version | sed -n '1s/^NVIM v//p')
   [[ $(printf '%s\n' "$min" "$cur" | sort -V | head -n1) == "$min" ]] && return 0
@@ -114,15 +111,14 @@ install_lazygit() {
   esac
 }
 
-install_brew() {
-  if [[ ! -x $BREW ]]; then
-    say "Homebrew"
-    local script; script=$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)
-    NONINTERACTIVE=1 /bin/bash -c "$script"
+install_cli() {   # one at a time, so a package the distro lacks doesn't abort the run
+  (( ${#CLI_PKGS[@]} )) || return 0
+  say "CLI tools"
+  local p
+  for p in "${CLI_PKGS[@]}"; do pkg "$p" || warn "Could not install $p"; done
+  if has batcat && ! has bat; then   # Debian/Ubuntu name
+    mkdir -p "$HOME/.local/bin"; ln -sf "$(command -v batcat)" "$HOME/.local/bin/bat"
   fi
-  eval "$($BREW shellenv)"
-  (( ${#BREW_PKGS[@]} )) && brew install "${BREW_PKGS[@]}"
-  return 0
 }
 
 backup_rc() {
@@ -133,8 +129,7 @@ backup_rc() {
 default_zshrc() {
   local new; new=$(mktemp)
   cat >"$new" <<'EOF'
-##### PATH & HOMEBREW #####
-[[ -x /home/linuxbrew/.linuxbrew/bin/brew ]] && eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+##### PATH #####
 typeset -U path                                  # no duplicate PATH entries
 path=("$HOME/.local/bin" $path)
 
@@ -150,39 +145,63 @@ fi
 alias lg='lazygit'
 
 ##### PROMPT & PLUGINS (syntax highlighting stays last) #####
-(( $+commands[fzf] ))      && source <(fzf --zsh 2>/dev/null)
+if (( $+commands[fzf] )); then
+  if fzf --zsh &>/dev/null; then source <(fzf --zsh)
+  else   # older distro fzf has no --zsh
+    for f in /usr/share/doc/fzf/examples/key-bindings.zsh(N); do source $f; done
+  fi
+fi
 (( $+commands[starship] )) && eval "$(starship init zsh)"
-for p in zsh-autosuggestions zsh-syntax-highlighting; do
-  [[ -f ~/.zsh/$p/$p.zsh ]] && source ~/.zsh/$p/$p.zsh
-done
+ZINIT_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/zinit/zinit.git"
+if [[ -f $ZINIT_HOME/zinit.zsh ]]; then
+  source "$ZINIT_HOME/zinit.zsh"
+  zinit light zsh-users/zsh-autosuggestions
+  zinit light zsh-users/zsh-syntax-highlighting
+fi
 EOF
   if cmp -s "$new" "$HOME/.zshrc"; then rm "$new"; else backup_rc; mv "$new" "$HOME/.zshrc"; fi
 }
 
-configure_zshrc() {   # user's dotfiles if given, else the default above
-  [[ -n $DOTFILES_REPO ]] || { default_zshrc; return; }
+link_dotfile() {   # <stow package> <path inside package == path inside $HOME>
+  local src="$DOTFILES/$1/$2" dst="$HOME/$2"
+  [[ -e $src ]] || { warn "No $1/$2 in $DOTFILES, skipped"; return 0; }
+  [[ $dst -ef $src ]] && return 0   # already linked
+  [[ ! -e $dst && ! -L $dst ]] || mv "$dst" "$dst.bak-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$(dirname "$dst")"      # stops stow from symlinking all of ~/.config
+  stow -d "$DOTFILES" -t "$HOME" -R "$1"
+}
+
+configure_dotfiles() {   # link zsh + neovim from dotfiles, or write the built-in zshrc
+  [[ $DOTFILES_REPO != none ]] || { default_zshrc; return; }
   if [[ -d $DOTFILES/.git ]]; then
     git -C "$DOTFILES" pull --ff-only || warn "Dotfiles not updated (local changes?)"
   else
     git clone "$DOTFILES_REPO" "$DOTFILES"
   fi
-  if [[ ! -f $DOTFILES/zsh/.zshrc ]]; then
-    warn "No zsh/.zshrc in $DOTFILES, using default"; default_zshrc; return
+  if [[ -f $DOTFILES/zsh/.zshrc ]]; then
+    link_dotfile zsh .zshrc
+    grep -q zinit "$DOTFILES/zsh/.zshrc" || warn "zsh/.zshrc doesn't load zinit, so no plugins"
+  else
+    warn "No zsh/.zshrc in $DOTFILES, using default"; default_zshrc
   fi
-  [[ $HOME/.zshrc -ef $DOTFILES/zsh/.zshrc ]] || backup_rc
-  stow -d "$DOTFILES" -t "$HOME" -R zsh
+  link_dotfile neovim .config/nvim
+}
+
+install_zinit() {   # NO_EDIT: installer must not append to the symlinked .zshrc
+  [[ -f $ZINIT_DIR/zinit.zsh ]] && return 0
+  say "Zinit"
+  local script
+  script=$(curl --fail --show-error --silent --location https://raw.githubusercontent.com/zdharma-continuum/zinit/HEAD/scripts/install.sh)
+  NO_EDIT=1 NO_TUTORIAL=1 bash -c "$script"
 }
 
 setup_shell() {
   say "Zsh + Starship"
   has starship || { curl -fsSL https://starship.rs/install.sh | sh -s -- -y; }
-  mkdir -p "$CONF" "$HOME/.zsh"
+  mkdir -p "$CONF"
   [[ -f $CONF/starship.toml ]] || starship preset catppuccin-powerline -o "$CONF/starship.toml"
-  local p
-  for p in zsh-autosuggestions zsh-syntax-highlighting; do
-    clone "https://github.com/zsh-users/$p.git" "$HOME/.zsh/$p"
-  done
-  configure_zshrc
+  install_zinit
+  configure_dotfiles
 
   local zsh_path; zsh_path=$(command -v zsh)
   [[ $(getent passwd "$USER" | cut -d: -f7) == */zsh ]] || sudo usermod -s "$zsh_path" "$USER"
@@ -255,8 +274,8 @@ EOF
   rm -rf "$t"
 }
 
-setup_lazyvim() {
-  say "LazyVim"
+install_nvim_deps() {   # tools the nvim config calls
+  say "Neovim dependencies"
   case $OS in
     debian) pkg ripgrep fd-find fzf nodejs npm
             has tree-sitter || sudo npm install -g tree-sitter-cli ;;
@@ -266,28 +285,18 @@ setup_lazyvim() {
   if has fdfind && ! has fd; then
     mkdir -p "$HOME/.local/bin"; ln -sf "$(command -v fdfind)" "$HOME/.local/bin/fd"
   fi
-
-  if [[ ! -f $CONF/nvim/lua/config/lazy.lua ]]; then
-    local d stamp; stamp=$(date +%Y%m%d-%H%M%S)
-    for d in "$CONF/nvim" "$HOME/.local/share/nvim" "$HOME/.local/state/nvim" "$HOME/.cache/nvim"; do
-      [[ ! -e $d ]] || mv "$d" "$d.bak-$stamp"
-    done
-    git clone --depth=1 https://github.com/LazyVim/starter "$CONF/nvim"
-    rm -rf "$CONF/nvim/.git"
-  fi
-  nvim --headless "+Lazy! sync" +qa || warn "Plugin sync incomplete; just open nvim once"
 }
 
 # ---------- run ----------
 sudo -v
 install_core
-install_neovim
+install_neovim          # check/upgrade before its config gets linked
+install_nvim_deps
 if (( DO_LG ));   then install_lazygit; fi
-if (( DO_BREW )); then install_brew; fi
+install_cli
 setup_shell
 if (( DO_FONT )); then install_font; fi
 if (( DO_GIT ));  then setup_git; fi
-if (( DO_LV ));   then setup_lazyvim; fi
 
 say "Done. Log out and back in to start in zsh."
 if (( DO_FONT )); then echo "Set your terminal font to 'JetBrainsMono Nerd Font'."; fi
