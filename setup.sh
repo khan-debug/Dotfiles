@@ -224,6 +224,7 @@ gpg.ssh.allowedSignersFile $signers
 commit.gpgsign true
 tag.gpgsign true
 push.autoSetupRemote true
+url.git@github.com:.pushInsteadOf https://github.com/
 EOF
 
   local scopes=admin:public_key,admin:ssh_signing_key
