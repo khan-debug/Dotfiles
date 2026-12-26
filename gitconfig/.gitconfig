@@ -1,6 +1,7 @@
 [user]
 	name = khan-debug
-	email = 160346976+khan-debug@users.noreply.github.com
+	email = aarijkhan@proton.me
+	signingkey = /home/aarijkhan/.ssh/id_ed25519.pub
 [filter "lfs"]
 	required = true
 	clean = git-lfs clean -- %f
@@ -12,3 +13,17 @@
 [credential "https://github.com"]
 	helper = 
 	helper = !/home/linuxbrew/.linuxbrew/bin/gh auth git-credential
+[inti]
+	default = Branch
+[gpg]
+	format = ssh
+[commit]
+	gpgsign = true
+[init]
+	defaultBranch = main
+[gpg "ssh"]
+	allowedSignersFile = /home/aarijkhan/.ssh/allowed_signers
+[tag]
+	gpgsign = true
+[push]
+	autoSetupRemote = true

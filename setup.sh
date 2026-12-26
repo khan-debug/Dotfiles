@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# One-shot workstation setup: Fedora / Debian / Ubuntu / Arch. Safe to re-run.
+set -euo pipefail
+
+[[ $EUID -ne 0 ]] || { echo "Run as your normal user, not root." >&2; exit 1; }
+
+. /etc/os-release
+case " $ID ${ID_LIKE:-} " in
+  *fedora*)            OS=fedora ;;
+  *debian*|*ubuntu*)   OS=debian ;;
+  *arch*)              OS=arch ;;
+  *) echo "Unsupported distro: $ID" >&2; exit 1 ;;
+esac
+
+case $(uname -m) in
+  x86_64)        NVIM_ARCH=x86_64 ;;
+  aarch64|arm64) NVIM_ARCH=arm64 ;;
+  *) echo "Unsupported CPU: $(uname -m)" >&2; exit 1 ;;
+esac
+
+CONF="$HOME/.config"
+BREW=/home/linuxbrew/.linuxbrew/bin/brew
+KEY="$HOME/.ssh/id_ed25519"
+DOTFILES="$HOME/Dotfiles"
+
+say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[1;33m!! %s\033[0m\n' "$*" >&2; }
+has()  { command -v "$1" >/dev/null 2>&1; }
+ask()  { local a; read -rp "$1 [Y/n] " a; [[ ! $a =~ ^[Nn] ]]; }
+clone() { [[ -d $2 ]] || git clone --depth=1 "$1" "$2"; }
+
+pkg() {
+  case $OS in
+    fedora) sudo dnf install -y "$@" ;;
+    debian) sudo apt-get install -y "$@" ;;
+    arch)   sudo pacman -S --needed --noconfirm "$@" ;;
+  esac
+}
+
+# ---------- questions (all up front) ----------
+ask "Set up Git + GitHub SSH signing?"      && DO_GIT=1  || DO_GIT=0
+ask "Install lazygit (native)?"             && DO_LG=1   || DO_LG=0
+ask "Set up LazyVim?"                       && DO_LV=1   || DO_LV=0
+ask "Install JetBrainsMono Nerd Font (needed for prompt icons)?" && DO_FONT=1 || DO_FONT=0
+read -rp "Your dotfiles git URL (needs zsh/.zshrc) [Enter = use default zshrc]: " DOTFILES_REPO
+DO_BREW=0 BREW_PKGS=()
+if ask "Install Homebrew?"; then
+  DO_BREW=1
+  read -rp "Brew packages [Enter = ripgrep fzf bat eza | 'none' | your own list]: " reply
+  [[ $reply == none ]] || read -ra BREW_PKGS <<<"${reply:-ripgrep fzf bat eza}"
+fi
+
+if (( DO_GIT )); then
+  old_name=$(git config --global user.name 2>/dev/null || true)
+  old_mail=$(git config --global user.email 2>/dev/null || true)
+  read -rp "Git name [${old_name}]: " GIT_NAME;  GIT_NAME=${GIT_NAME:-$old_name}
+  read -rp "Git email [${old_mail}]: " GIT_MAIL; GIT_MAIL=${GIT_MAIL:-$old_mail}
+  [[ -n $GIT_NAME && -n $GIT_MAIL ]] || { echo "Name and email required." >&2; exit 1; }
+fi
+
+# ---------- steps ----------
+install_core() {
+  say "Core packages ($OS)"
+  local common=(zsh git curl tar unzip fontconfig file stow)
+  case $OS in
+    fedora) sudo dnf upgrade -y --refresh
+            pkg "${common[@]}" xz gh openssh-clients gcc make procps-ng neovim ;;
+    arch)   sudo pacman -Syu --noconfirm
+            pkg "${common[@]}" xz github-cli openssh base-devel neovim ;;
+    debian)
+      sudo apt-get update
+      pkg "${common[@]}" xz-utils openssh-client build-essential procps
+      # distro gh is often too old for signing keys, so use GitHub's repo
+      sudo mkdir -p -m 755 /etc/apt/keyrings
+      curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg |
+        sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null
+      sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+      echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" |
+        sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+      sudo apt-get update
+      pkg gh ;;
+  esac
+}
+
+install_neovim() {   # LazyVim needs >= 0.11.2; many distros ship older
+  local min=0.11.2 cur=0
+  has nvim && cur=$(nvim --version | sed -n '1s/^NVIM v//p')
+  [[ $(printf '%s\n' "$min" "$cur" | sort -V | head -n1) == "$min" ]] && return 0
+  say "Installing latest Neovim release"
+  local tmp; tmp=$(mktemp -d)
+  curl -fL "https://github.com/neovim/neovim/releases/latest/download/nvim-linux-$NVIM_ARCH.tar.gz" -o "$tmp/nvim.tgz"
+  sudo rm -rf "/opt/nvim-linux-$NVIM_ARCH"
+  sudo tar -xzf "$tmp/nvim.tgz" -C /opt
+  sudo ln -sf "/opt/nvim-linux-$NVIM_ARCH/bin/nvim" /usr/local/bin/nvim
+  rm -rf "$tmp"
+  hash -r
+}
+
+install_lazygit() {
+  has lazygit && return 0
+  say "lazygit"
+  case $OS in
+    arch)   pkg lazygit ;;
+    fedora) pkg dnf-plugins-core; sudo dnf copr enable -y dejan/lazygit; pkg lazygit ;;
+    debian)
+      pkg lazygit 2>/dev/null && return 0
+      local tmp url; tmp=$(mktemp -d)
+      url=$(curl -fsSL https://api.github.com/repos/jesseduffield/lazygit/releases/latest |
+            grep -io "https://[^\"]*linux_${NVIM_ARCH}\.tar\.gz")
+      curl -fL "$url" -o "$tmp/lg.tgz"
+      tar -xzf "$tmp/lg.tgz" -C "$tmp" lazygit
+      sudo install "$tmp/lazygit" /usr/local/bin/lazygit
+      rm -rf "$tmp" ;;
+  esac
+}
+
+install_brew() {
+  if [[ ! -x $BREW ]]; then
+    say "Homebrew"
+    local script; script=$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)
+    NONINTERACTIVE=1 /bin/bash -c "$script"
+  fi
+  eval "$($BREW shellenv)"
+  (( ${#BREW_PKGS[@]} )) && brew install "${BREW_PKGS[@]}"
+  return 0
+}
+
+backup_rc() {
+  local rc="$HOME/.zshrc"
+  [[ ! -e $rc && ! -L $rc ]] || mv "$rc" "$rc.bak-$(date +%Y%m%d-%H%M%S)"
+}
+
+default_zshrc() {
+  local new; new=$(mktemp)
+  cat >"$new" <<'EOF'
+##### PATH & HOMEBREW #####
+[[ -x /home/linuxbrew/.linuxbrew/bin/brew ]] && eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+typeset -U path                                  # no duplicate PATH entries
+path=("$HOME/.local/bin" $path)
+
+##### SHELL #####
+HISTFILE=~/.zsh_history HISTSIZE=50000 SAVEHIST=50000
+setopt SHARE_HISTORY HIST_IGNORE_ALL_DUPS CORRECT
+autoload -Uz compinit && compinit
+
+##### ALIASES #####
+if (( $+commands[eza] )); then
+  alias ls='eza -lh --icons' lss='eza -lha --icons'
+fi
+alias lg='lazygit'
+
+##### PROMPT & PLUGINS (syntax highlighting stays last) #####
+(( $+commands[fzf] ))      && source <(fzf --zsh 2>/dev/null)
+(( $+commands[starship] )) && eval "$(starship init zsh)"
+for p in zsh-autosuggestions zsh-syntax-highlighting; do
+  [[ -f ~/.zsh/$p/$p.zsh ]] && source ~/.zsh/$p/$p.zsh
+done
+EOF
+  if cmp -s "$new" "$HOME/.zshrc"; then rm "$new"; else backup_rc; mv "$new" "$HOME/.zshrc"; fi
+}
+
+configure_zshrc() {   # user's dotfiles if given, else the default above
+  [[ -n $DOTFILES_REPO ]] || { default_zshrc; return; }
+  if [[ -d $DOTFILES/.git ]]; then
+    git -C "$DOTFILES" pull --ff-only || warn "Dotfiles not updated (local changes?)"
+  else
+    git clone "$DOTFILES_REPO" "$DOTFILES"
+  fi
+  if [[ ! -f $DOTFILES/zsh/.zshrc ]]; then
+    warn "No zsh/.zshrc in $DOTFILES, using default"; default_zshrc; return
+  fi
+  [[ $HOME/.zshrc -ef $DOTFILES/zsh/.zshrc ]] || backup_rc
+  stow -d "$DOTFILES" -t "$HOME" -R zsh
+}
+
+setup_shell() {
+  say "Zsh + Starship"
+  has starship || { curl -fsSL https://starship.rs/install.sh | sh -s -- -y; }
+  mkdir -p "$CONF" "$HOME/.zsh"
+  [[ -f $CONF/starship.toml ]] || starship preset catppuccin-powerline -o "$CONF/starship.toml"
+  local p
+  for p in zsh-autosuggestions zsh-syntax-highlighting; do
+    clone "https://github.com/zsh-users/$p.git" "$HOME/.zsh/$p"
+  done
+  configure_zshrc
+
+  local zsh_path; zsh_path=$(command -v zsh)
+  [[ $(getent passwd "$USER" | cut -d: -f7) == */zsh ]] || sudo usermod -s "$zsh_path" "$USER"
+}
+
+install_font() {
+  local dir="$HOME/.local/share/fonts/JetBrainsMonoNF"
+  [[ -d $dir ]] && return 0
+  say "Nerd Font"
+  local tmp; tmp=$(mktemp -d)
+  curl -fL https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.tar.xz -o "$tmp/font.txz"
+  mkdir -p "$dir"
+  tar -xJf "$tmp/font.txz" -C "$dir"
+  fc-cache -f "$dir"
+  rm -rf "$tmp"
+}
+
+setup_git() {
+  say "Git identity, SSH key, signing"
+  mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
+  if [[ ! -f $KEY ]]; then
+    echo "Passphrase: empty = commits sign silently (key unprotected on disk); set one = you may be asked on each commit."
+    ssh-keygen -t ed25519 -C "$GIT_MAIL" -f "$KEY"
+  fi
+  [[ -f $KEY.pub ]] || ssh-keygen -y -f "$KEY" >"$KEY.pub"
+
+  local signers="$HOME/.ssh/allowed_signers" entry
+  entry="$GIT_MAIL $(cut -d' ' -f1,2 "$KEY.pub")"
+  grep -qxF "$entry" "$signers" 2>/dev/null || echo "$entry" >>"$signers"
+
+  local k v
+  while read -r k v; do git config --global "$k" "$v"; done <<EOF
+user.name $GIT_NAME
+user.email $GIT_MAIL
+init.defaultBranch main
+gpg.format ssh
+user.signingkey $KEY.pub
+gpg.ssh.allowedSignersFile $signers
+commit.gpgsign true
+tag.gpgsign true
+push.autoSetupRemote true
+EOF
+
+  local scopes=admin:public_key,admin:ssh_signing_key
+  if gh auth status -h github.com >/dev/null 2>&1; then
+    gh auth refresh -h github.com -s "$scopes"
+  else
+    gh auth login -h github.com -p ssh -w --skip-ssh-key -s "$scopes"
+  fi
+  local type
+  for type in authentication signing; do
+    gh ssh-key add "$KEY.pub" --type "$type" --title "$HOSTNAME" || warn "Could not add $type key"
+  done
+
+  # trust GitHub's host keys (fetched over HTTPS), so first push doesn't prompt
+  local hosts="$HOME/.ssh/known_hosts" keys
+  keys=$(gh api meta --jq '.ssh_keys[] | "github.com " + .')
+  touch "$hosts"
+  while read -r k; do grep -qxF "$k" "$hosts" || echo "$k" >>"$hosts"; done <<<"$keys"
+
+  # prove signing + verification work
+  local t; t=$(mktemp -d)
+  git -C "$t" init -q
+  if git -C "$t" commit -q --allow-empty -m test && git -C "$t" verify-commit HEAD 2>/dev/null; then
+    echo "Signed commit verified locally."
+  else
+    warn "Signing test failed"
+  fi
+  rm -rf "$t"
+}
+
+setup_lazyvim() {
+  say "LazyVim"
+  case $OS in
+    debian) pkg ripgrep fd-find fzf nodejs npm
+            has tree-sitter || sudo npm install -g tree-sitter-cli ;;
+    fedora) pkg ripgrep fd-find fzf tree-sitter-cli ;;
+    arch)   pkg ripgrep fd fzf tree-sitter-cli ;;
+  esac
+  if has fdfind && ! has fd; then
+    mkdir -p "$HOME/.local/bin"; ln -sf "$(command -v fdfind)" "$HOME/.local/bin/fd"
+  fi
+
+  if [[ ! -f $CONF/nvim/lua/config/lazy.lua ]]; then
+    local d stamp; stamp=$(date +%Y%m%d-%H%M%S)
+    for d in "$CONF/nvim" "$HOME/.local/share/nvim" "$HOME/.local/state/nvim" "$HOME/.cache/nvim"; do
+      [[ ! -e $d ]] || mv "$d" "$d.bak-$stamp"
+    done
+    git clone --depth=1 https://github.com/LazyVim/starter "$CONF/nvim"
+    rm -rf "$CONF/nvim/.git"
+  fi
+  nvim --headless "+Lazy! sync" +qa || warn "Plugin sync incomplete; just open nvim once"
+}
+
+# ---------- run ----------
+sudo -v
+install_core
+install_neovim
+if (( DO_LG ));   then install_lazygit; fi
+if (( DO_BREW )); then install_brew; fi
+setup_shell
+if (( DO_FONT )); then install_font; fi
+if (( DO_GIT ));  then setup_git; fi
+if (( DO_LV ));   then setup_lazyvim; fi
+
+say "Done. Log out and back in to start in zsh."
+if (( DO_FONT )); then echo "Set your terminal font to 'JetBrainsMono Nerd Font'."; fi
